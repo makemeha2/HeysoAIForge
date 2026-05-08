@@ -21,8 +21,16 @@ START_PREREQS: dict[str, tuple[RoleName, ...]] = {
     "be_reviewer": ("leader", "be_dev"),
     "fe_reviewer": ("leader", "fe_dev"),
     "leader_review": ("leader", "be_dev", "fe_dev", "be_reviewer", "fe_reviewer"),
-    "qa": ("leader", "leader_review"),
-    "leader_final": ("leader", "leader_review", "qa"),
+    "qa": ("leader", "be_dev", "fe_dev", "be_reviewer", "fe_reviewer", "leader_review"),
+    "leader_final": (
+        "leader",
+        "be_dev",
+        "fe_dev",
+        "be_reviewer",
+        "fe_reviewer",
+        "leader_review",
+        "qa",
+    ),
 }
 
 REPORT_KEY: dict[RoleName, str] = {

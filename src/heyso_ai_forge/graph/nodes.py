@@ -60,6 +60,52 @@ def _emit(event: str, **kw):
         pass
 
 
+def _logs_dir(state: CycleState) -> Path | None:
+    runtime = state.get("runtime_dir")
+    if not runtime:
+        return None
+    p = Path(runtime) / "logs"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _write_stdin_log(state: CycleState, role: RoleName, system: str, user: str) -> None:
+    logs = _logs_dir(state)
+    if logs is None:
+        return
+    run_id = state.get("run_id") or "run"
+    path = logs / f"{role}.{run_id}.stdin.txt"
+    try:
+        path.write_text(
+            f"# system\n{system}\n\n# user\n{user}\n", encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def _write_out_log(state: CycleState, role: RoleName, text: str) -> None:
+    logs = _logs_dir(state)
+    if logs is None:
+        return
+    run_id = state.get("run_id") or "run"
+    path = logs / f"{role}.{run_id}.out.log"
+    try:
+        path.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _write_failure_report(rc: RoleConfig, role: RoleName, exc: Exception, elapsed: float) -> str:
+    text = (
+        f"# {role} 실행 실패\n\n"
+        f"- error: {exc}\n"
+        f"- elapsed_sec: {elapsed:.2f}\n"
+    )
+    rc.report_path.parent.mkdir(parents=True, exist_ok=True)
+    rc.report_path.write_text(text, encoding="utf-8")
+    return text
+
+
 async def _run_role(
     *,
     ctx: NodeContext,
@@ -72,6 +118,7 @@ async def _run_role(
     system_prompt = build_prompt(
         rc, ctx.plan_dir, owner_directives=state.get("owner_directives", "")
     )
+    _write_stdin_log(state, role, system_prompt, user_message)
 
     _emit("llm_call_start", role=role, model=rc.model, provider=rc.provider)
     started = time.perf_counter()
@@ -83,6 +130,9 @@ async def _run_role(
             on_delta=lambda d: _emit("llm_delta", role=role, text=d),
         )
     except Exception as exc:
+        elapsed = time.perf_counter() - started
+        failure_text = _write_failure_report(rc, role, exc, elapsed)
+        _write_out_log(state, role, failure_text)
         _emit("llm_error", role=role, error=str(exc))
         record: RoleRunRecord = {
             "role": role,
@@ -91,13 +141,14 @@ async def _run_role(
             "status": "failed",
             "input_tokens": 0,
             "output_tokens": 0,
-            "elapsed_sec": time.perf_counter() - started,
+            "elapsed_sec": elapsed,
             "error": str(exc),
         }
-        return "", record
+        return failure_text, record
 
     rc.report_path.parent.mkdir(parents=True, exist_ok=True)
     rc.report_path.write_text(result.text, encoding="utf-8")
+    _write_out_log(state, role, result.text)
     _emit(
         "llm_call_done",
         role=role,
@@ -171,10 +222,11 @@ async def _run_dev_agent_role(
     system_prompt = build_prompt(
         rc, ctx.plan_dir, owner_directives=state.get("owner_directives", "")
     )
+    _write_stdin_log(state, role, system_prompt, user_message)
     _emit("agent_call_start", role=role, model=rc.model, provider=rc.provider)
     started = time.perf_counter()
     try:
-        agent = build_dev_agent(rc, system_prompt=system_prompt)
+        agent = build_dev_agent(rc, role=role, system_prompt=system_prompt)
         result = await agent.ainvoke(
             {"messages": [("user", user_message)]},
             {"recursion_limit": 80},
@@ -191,6 +243,9 @@ async def _run_dev_agent_role(
                 changed_files_path=str(changed_path or ""),
             )
     except Exception as exc:
+        elapsed = time.perf_counter() - started
+        failure_text = _write_failure_report(rc, role, exc, elapsed)
+        _write_out_log(state, role, failure_text)
         _emit("llm_error", role=role, error=str(exc))
         record: RoleRunRecord = {
             "role": role,
@@ -199,14 +254,15 @@ async def _run_dev_agent_role(
             "status": "failed",
             "input_tokens": 0,
             "output_tokens": 0,
-            "elapsed_sec": time.perf_counter() - started,
+            "elapsed_sec": elapsed,
             "tool_calls": 0,
             "error": str(exc),
         }
-        return "", record
+        return failure_text, record
 
     rc.report_path.parent.mkdir(parents=True, exist_ok=True)
     rc.report_path.write_text(text, encoding="utf-8")
+    _write_out_log(state, role, text)
     elapsed = time.perf_counter() - started
     _emit(
         "agent_call_done",
@@ -331,6 +387,13 @@ def _make_dev_node(ctx: NodeContext, role: RoleName, required_key: str, report_k
             _write_skipped(ctx, role)
             _emit("node_skipped", node=role)
             return {report_key: "SKIPPED", "role_runs": [_skip_record(role, rc.model, rc.provider)]}
+
+        targets = state.get("rework_targets") or []
+        if state.get("rework_required") and targets and role not in targets:
+            rc = ctx.roles[role]
+            existing = state.get(report_key) or ""
+            _emit("node_skipped", node=role, reason="rework_not_targeted")
+            return {report_key: existing, "role_runs": [_skip_record(role, rc.model, rc.provider)]}
 
         msg = _build_user_message(state, role)
         if state.get("dry_run") or not ctx.enable_tool_agents:

@@ -1,6 +1,7 @@
 """Sandboxed tools for be_dev / fe_dev ReAct agents."""
 from __future__ import annotations
 
+import functools
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,35 @@ def _display_path(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
-def make_dev_tools(working_directory: Path) -> list[StructuredTool]:
+def _emit_tool(event: str, **kw) -> None:
+    try:
+        from langgraph.config import get_stream_writer
+
+        w = get_stream_writer()
+    except Exception:
+        return
+    try:
+        w({"event": event, **kw})
+    except Exception:
+        pass
+
+
+def _wrap_with_events(role: str | None, name: str, fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        _emit_tool("tool_call_start", role=role, tool=name)
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            _emit_tool("tool_call_done", role=role, tool=name, error=str(exc))
+            raise
+        _emit_tool("tool_call_done", role=role, tool=name)
+        return result
+
+    return wrapper
+
+
+def make_dev_tools(working_directory: Path, *, role: str | None = None) -> list[StructuredTool]:
     """Create file/shell tools scoped to ``working_directory``."""
     wd = working_directory.resolve()
 
@@ -81,11 +110,12 @@ def make_dev_tools(working_directory: Path) -> list[StructuredTool]:
             f"--- stderr ---\n{r.stderr[-2000:]}"
         )
 
+    raw = [read_file, write_file, edit_file, list_directory, glob_files, run_shell]
     return [
-        StructuredTool.from_function(read_file),
-        StructuredTool.from_function(write_file),
-        StructuredTool.from_function(edit_file),
-        StructuredTool.from_function(list_directory),
-        StructuredTool.from_function(glob_files),
-        StructuredTool.from_function(run_shell),
+        StructuredTool.from_function(
+            _wrap_with_events(role, fn.__name__, fn),
+            name=fn.__name__,
+            description=fn.__doc__ or "",
+        )
+        for fn in raw
     ]

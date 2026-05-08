@@ -96,6 +96,19 @@ class ProgressMonitor:
             self._set_status_line(
                 f"[{_now()}] {node} ✓ tools={r.tool_calls} ({r.elapsed_sec:.1f}s)"
             )
+        elif kind == "tool_call_start" and node in self._roles:
+            r = self._roles[node]
+            tool_name = event.get("tool", "")
+            self._set_status_line(f"[{_now()}] {node} ▷ tool {tool_name}")
+        elif kind == "tool_call_done" and node in self._roles:
+            r = self._roles[node]
+            r.tool_calls += 1
+            tool_name = event.get("tool", "")
+            err = event.get("error")
+            suffix = f" error={err}" if err else ""
+            self._set_status_line(
+                f"[{_now()}] {node} ◁ tool {tool_name} ✓ (#{r.tool_calls}){suffix}"
+            )
         elif kind == "git_artifacts_captured" and node in self._roles:
             self._set_status_line(f"[{_now()}] {node} ⎇ git artifacts captured")
         elif kind == "node_skipped" and node in self._roles:

@@ -18,7 +18,9 @@ def fake_plan(tmp_path: Path):
     (plans / "prompt_addendum_001_common.md").write_text("COMMON ADDENDUM\n", encoding="utf-8")
     (plans / "prompt_leader_addendum_002_only_for_leader.md").write_text("LEADER ONLY\n", encoding="utf-8")
     (plans / "prompt_backend_addendum_010_be.md").write_text("BACKEND ADDENDUM\n", encoding="utf-8")
-    (plans / "plan.md").write_text("# Plan\nOwner: top priority directive\n", encoding="utf-8")
+    (plans / "plan.md").write_text(
+        "# Plan\nOwner: top priority directive\nPLAN_BODY_MARKER\n", encoding="utf-8"
+    )
 
     paths = resolve_plan_paths(plan_name, root=tmp_path)
     paths.ensure()
@@ -61,6 +63,10 @@ def test_build_prompt_contains_owner_and_slim_rules_for_leader(fake_plan):
     assert "LEADER ONLY" in prompt
     # plan.md priority footer
     assert "plan.md" in prompt
+    # plan.md 본문이 포함되어야 한다
+    assert "PLAN_BODY_MARKER" in prompt
+    # OWNER DIRECTIVE 가 LEADER BASE PROMPT 보다 먼저 등장해야 한다
+    assert prompt.index("OWNER DIRECTIVE") < prompt.index("LEADER BASE PROMPT")
 
 
 def test_build_prompt_for_be_dev_does_not_have_leader_rules(fake_plan):

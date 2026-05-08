@@ -79,3 +79,9 @@ async def test_full_cycle_dry_run(tmp_path: Path):
     assert (paths.reports_dir / "leader_review_report.md").exists()
     assert (paths.reports_dir / "qa_report.md").exists()
     assert (paths.reports_dir / "leader_final_report.md").exists()
+
+    # stdin / out 로그가 run_id별로 생성되었는지 (BE/FE는 SKIPPED라 미생성)
+    assert (paths.logs_dir / "leader.t1.stdin.txt").exists()
+    assert (paths.logs_dir / "leader.t1.out.log").exists()
+    assert (paths.logs_dir / "qa.t1.stdin.txt").exists()
+    assert (paths.logs_dir / "qa.t1.out.log").exists()

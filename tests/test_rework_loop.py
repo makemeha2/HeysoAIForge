@@ -155,3 +155,92 @@ async def test_be_fe_both_active_and_rework_loop(tmp_path: Path):
     # leader_review 가 2회 호출되었어야 함 (1회차 rework + 2회차 proceed)
     assert factory.leader_review_calls >= 2, \
         f"leader_review 가 {factory.leader_review_calls}회만 호출됨"
+
+
+class BeOnlyReworkFactory:
+    """leader_review 첫 호출에서 REWORK_TARGETS=be_dev 만 요구."""
+
+    def __init__(self):
+        self.leader_review_calls = 0
+        self.be_dev_calls = 0
+        self.fe_dev_calls = 0
+
+    def __call__(self, model: str, system: str, user: str) -> str:
+        is_leader_review = "BE 리뷰" in user and "FE 리뷰" in user
+        if "QA 결과" in user:
+            return "# Leader Final\nDecision: COMPLETED\n"
+
+        if is_leader_review:
+            self.leader_review_calls += 1
+            if self.leader_review_calls == 1:
+                return (
+                    "# LR 1\n"
+                    "REWORK_REQUIRED: true\n"
+                    "REWORK_TARGETS: be_dev\n"
+                )
+            return "# LR final\nREWORK_REQUIRED: false\nDecision: COMPLETED\n"
+
+        if "리더 리뷰" not in user and "BE 결과" not in user and "리더 작업지시" not in user:
+            return "# Leader\nBE_REQUIRED: true\nFE_REQUIRED: true\n"
+
+        if "BE BASE" in (system or "") and "리더 작업지시" in user and "BE 작업 결과" not in user:
+            self.be_dev_calls += 1
+            return f"# BE Output v{self.be_dev_calls}\n"
+        if "FE BASE" in (system or "") and "리더 작업지시" in user and "FE 작업 결과" not in user:
+            self.fe_dev_calls += 1
+            return f"# FE Output v{self.fe_dev_calls}\n"
+
+        return "# Mock\nDecision: COMPLETED\n"
+
+
+@pytest.mark.asyncio
+async def test_rework_targets_be_only_preserves_fe(tmp_path: Path):
+    plan_name = "rework_test"
+    _make_plan_dir(tmp_path)
+    # plan_backend.md / prompt_frontend.md 시그니처를 명확하게 만든다
+    plans = tmp_path / "HeysoDiaryDocs" / "docs" / "plans" / plan_name
+    (plans / "prompt_backend.md").write_text("# BE BASE\n", encoding="utf-8")
+    (plans / "prompt_frontend.md").write_text("# FE BASE\n", encoding="utf-8")
+
+    paths = resolve_plan_paths(plan_name, root=tmp_path)
+    paths.ensure()
+
+    factory = BeOnlyReworkFactory()
+    mock = MockLlmClient(response_factory=factory)
+
+    class FactoryRoutingClient(RoutingLlmClient):
+        async def complete(self, *, model, system, user, on_delta=None, max_tokens=8192):
+            return await mock.complete(
+                model=model, system=system, user=user, on_delta=on_delta, max_tokens=max_tokens
+            )
+
+    llm = FactoryRoutingClient(dry_run=False)
+    roles = build_role_configs(paths)
+    ctx = NodeContext(
+        roles=roles, llm=llm, plan_dir=paths.plan_dir,
+        max_rework_passes=2, enable_tool_agents=False,
+    )
+
+    db = paths.runtime_dir / "ckpt2.sqlite"
+    async with AsyncSqliteSaver.from_conn_string(str(db)) as saver:
+        graph = build_graph(ctx, checkpointer=saver)
+        config = {"configurable": {"thread_id": "rework-be-only"}}
+        state = initial_state(
+            plan_name=plan_name, run_id="r1",
+            plan_dir=paths.plan_dir, reports_dir=paths.reports_dir,
+            runtime_dir=paths.runtime_dir,
+            owner_directives="", plan_text="Rework Plan", dry_run=False,
+        )
+        async for _mode, _payload in graph.astream(
+            state, config=config, stream_mode=["updates", "custom"]
+        ):
+            pass
+        snap = (await graph.aget_state(config)).values
+
+    # be_dev 는 2회, fe_dev 는 1회 호출됐어야 함
+    assert factory.be_dev_calls == 2, f"be_dev calls = {factory.be_dev_calls}"
+    assert factory.fe_dev_calls == 1, f"fe_dev calls = {factory.fe_dev_calls}"
+    # FE 보고서는 v1(첫 실행 결과)이 보존되어야 한다
+    assert "FE Output v1" in (snap.get("fe_dev_report") or "")
+    # BE 는 v2 (rework 결과)
+    assert "BE Output v2" in (snap.get("be_dev_report") or "")

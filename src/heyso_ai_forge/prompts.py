@@ -81,9 +81,12 @@ def build_prompt(
         for f in addenda:
             sections.append(f"\n### {f.name}\n{_read(f)}")
 
-    if (plan_dir / "plan.md").exists():
+    plan_md_path = plan_dir / "plan.md"
+    if plan_md_path.exists():
+        plan_text = _read(plan_md_path)
         sections.append(
             "\n---\n## 실행 우선순위\n- plan.md 에 확정 의사결정이 있으면 그 내용을 최우선 기준으로 따른다."
         )
+        sections.append(f"\n### plan.md\n{plan_text}")
 
     return "\n".join(sections)

@@ -85,6 +85,35 @@ def run(
     )
 
 
+@app.command()
+def resume(
+    plan: str = typer.Option(..., "--plan", help="plan 디렉터리 이름"),
+    run_id: str = typer.Option(..., "--run-id", help="재개할 기존 run_id"),
+    start_at: str = typer.Option(
+        "leader", "--start-at", help=f"체크포인트가 없을 때의 fallback 시작 노드: {VALID_START_NODES}"
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    max_rework_passes: int = typer.Option(1, "--max-rework", min=0, max=5),
+    root: Optional[Path] = typer.Option(None, "--root"),
+):
+    """이전 run_id의 thread_id를 재사용해 사이클을 재개한다.
+
+    체크포인트가 있으면 LangGraph saver가 마지막 상태를 복원한다.
+    없으면 ``--start-at`` 노드부터 reports/ 기반으로 상태를 재구성한다.
+    """
+    asyncio.run(
+        _run_cycle(
+            plan=plan,
+            start_at=start_at,
+            overrides=ModelOverrides(),
+            dry_run=dry_run,
+            max_rework_passes=max_rework_passes,
+            root=root,
+            resume_run_id=run_id,
+        )
+    )
+
+
 async def _run_cycle(
     *,
     plan: str,
@@ -93,6 +122,7 @@ async def _run_cycle(
     dry_run: bool,
     max_rework_passes: int,
     root: Path | None,
+    resume_run_id: str | None = None,
 ):
     paths = resolve_plan_paths(plan, root=root)
     if not paths.plan_dir.exists():
@@ -104,7 +134,7 @@ async def _run_cycle(
     plan_text = plan_md.read_text(encoding="utf-8") if plan_md.exists() else ""
     owner_directives = extract_owner_directives_from_files(plan_md)
 
-    run_id = time.strftime("%y%m%d_%H%M%S")
+    run_id = resume_run_id or time.strftime("%y%m%d_%H%M%S")
     started_at = datetime.now(timezone.utc)
 
     roles = build_role_configs(paths, overrides=overrides)
@@ -119,22 +149,12 @@ async def _run_cycle(
     stopper.install_signal_handlers()
     stopper.start_sentinel_watcher()
 
-    initial = load_existing_state(
-        paths=paths,
-        plan_name=plan,
-        run_id=run_id,
-        start_at=start_at,
-        owner_directives=owner_directives,
-        plan_text=plan_text,
-        dry_run=dry_run,
-    )
-
     db = paths.runtime_dir / "langgraph_checkpoint.sqlite"
-    final_state: dict = dict(initial)
 
     console.print(
         f"[bold cyan]HeysoAiForge[/] plan=[bold]{plan}[/] start_at=[bold]{start_at}[/] "
-        f"dry_run=[bold]{dry_run}[/]"
+        f"dry_run=[bold]{dry_run}[/] "
+        + (f"resume=[bold]{resume_run_id}[/]" if resume_run_id else "")
     )
 
     try:
@@ -142,10 +162,59 @@ async def _run_cycle(
             graph = build_graph(ctx, checkpointer=saver, start_at=start_at)
             config = {"configurable": {"thread_id": f"{plan}:{run_id}"}}
 
+            # 입력 결정:
+            #   - resume + 동일 thread_id 의 체크포인트가 존재 → input=None 으로 이어 실행
+            #   - 그 외 → load_existing_state / initial_state 로 새 입력
+            graph_input: dict | None
+            if resume_run_id:
+                snap = await graph.aget_state(config)
+                if snap and snap.values:
+                    graph_input = None
+                    console.print("[cyan]체크포인트에서 재개합니다.")
+                    final_state: dict = dict(snap.values)
+                else:
+                    console.print(
+                        "[yellow]체크포인트가 없어 reports/ 기반 fallback 으로 재개합니다."
+                    )
+                    try:
+                        graph_input = dict(load_existing_state(
+                            paths=paths,
+                            plan_name=plan,
+                            run_id=run_id,
+                            start_at=start_at,
+                            owner_directives=owner_directives,
+                            plan_text=plan_text,
+                            dry_run=dry_run,
+                        ))
+                    except FileNotFoundError:
+                        from .graph.state import initial_state
+                        graph_input = dict(initial_state(
+                            plan_name=plan,
+                            run_id=run_id,
+                            plan_dir=paths.plan_dir,
+                            reports_dir=paths.reports_dir,
+                            runtime_dir=paths.runtime_dir,
+                            owner_directives=owner_directives,
+                            plan_text=plan_text,
+                            dry_run=dry_run,
+                        ))
+                    final_state = dict(graph_input)
+            else:
+                graph_input = dict(load_existing_state(
+                    paths=paths,
+                    plan_name=plan,
+                    run_id=run_id,
+                    start_at=start_at,
+                    owner_directives=owner_directives,
+                    plan_text=plan_text,
+                    dry_run=dry_run,
+                ))
+                final_state = dict(graph_input)
+
             stop_injected = False
             with ProgressMonitor(console=console) as monitor:
                 async for mode, payload in graph.astream(
-                    initial, config=config, stream_mode=["updates", "custom"]
+                    graph_input, config=config, stream_mode=["updates", "custom"]
                 ):
                     if mode == "custom" and isinstance(payload, dict):
                         monitor.handle(payload)
