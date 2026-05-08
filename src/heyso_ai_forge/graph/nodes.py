@@ -1,0 +1,324 @@
+"""각 역할 노드 구현.
+
+설계 원칙:
+- 모든 노드는 stop_requested 를 먼저 체크. True면 즉시 빈 업데이트 반환(graceful).
+- BE/FE 가 미요구면 노드 안에서 `SKIPPED` 마커만 기록하고 LLM 호출 없이 종료
+  → multi-source fan-in 이 정상 동작.
+- 노드 안에서 ``get_stream_writer()`` 로 진행 이벤트 emit (노드 시작/모델 호출/완료/에러).
+- 보고서는 reports/ 디렉터리에 즉시 파일로 쓰고, state 에도 텍스트를 담는다
+  (재개 / 부분 summary 작성에 둘 다 필요).
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from langgraph.config import get_stream_writer
+
+from ..config import RoleConfig, RoleName
+from ..llm.client import LlmResult, RoutingLlmClient
+from ..prompts import build_prompt
+from ..reports import parse_report_directives
+from .state import CycleState, RoleRunRecord
+
+
+class NodeContext:
+    """그래프 빌드시 노드에 주입할 의존성 묶음."""
+
+    def __init__(
+        self,
+        *,
+        roles: dict[RoleName, RoleConfig],
+        llm: RoutingLlmClient,
+        plan_dir: Path,
+        max_rework_passes: int = 1,
+    ) -> None:
+        self.roles = roles
+        self.llm = llm
+        self.plan_dir = plan_dir
+        self.max_rework_passes = max_rework_passes
+
+
+# -- 공통 유틸 ----------------------------------------------------------------
+
+def _stop_check(state: CycleState) -> bool:
+    return bool(state.get("stop_requested"))
+
+
+def _emit(event: str, **kw):
+    try:
+        w = get_stream_writer()
+    except Exception:
+        return
+    try:
+        w({"event": event, **kw})
+    except Exception:
+        pass
+
+
+async def _run_role(
+    *,
+    ctx: NodeContext,
+    role: RoleName,
+    user_message: str,
+    state: CycleState,
+) -> tuple[str, RoleRunRecord]:
+    """역할 프롬프트 빌드 → LLM 호출 → 보고서 파일 저장."""
+    rc = ctx.roles[role]
+    system_prompt = build_prompt(
+        rc, ctx.plan_dir, owner_directives=state.get("owner_directives", "")
+    )
+
+    _emit("llm_call_start", role=role, model=rc.model, provider=rc.provider)
+    started = time.perf_counter()
+    try:
+        result: LlmResult = await ctx.llm.complete(
+            model=rc.model,
+            system=system_prompt,
+            user=user_message,
+            on_delta=lambda d: _emit("llm_delta", role=role, text=d),
+        )
+    except Exception as exc:
+        _emit("llm_error", role=role, error=str(exc))
+        record: RoleRunRecord = {
+            "role": role,
+            "model": rc.model,
+            "provider": rc.provider,
+            "status": "failed",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "elapsed_sec": time.perf_counter() - started,
+            "error": str(exc),
+        }
+        return "", record
+
+    rc.report_path.parent.mkdir(parents=True, exist_ok=True)
+    rc.report_path.write_text(result.text, encoding="utf-8")
+    _emit(
+        "llm_call_done",
+        role=role,
+        model=rc.model,
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
+        elapsed_sec=round(result.elapsed_sec, 2),
+    )
+    record = {
+        "role": role,
+        "model": rc.model,
+        "provider": rc.provider,
+        "status": "done",
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
+        "elapsed_sec": result.elapsed_sec,
+    }
+    return result.text, record
+
+
+def _skip_record(role: RoleName, model: str, provider: str) -> RoleRunRecord:
+    return {
+        "role": role,
+        "model": model,
+        "provider": provider,
+        "status": "skipped",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "elapsed_sec": 0.0,
+    }
+
+
+def _build_user_message(state: CycleState, role: RoleName) -> str:
+    """각 역할에 전달할 user 메시지(컨텍스트). plan_text + 선행 보고서들."""
+    parts: list[str] = []
+    plan_text = state.get("plan_text") or ""
+    if plan_text:
+        parts.append(f"## plan.md\n{plan_text}")
+
+    def add(label: str, key: str) -> None:
+        v = state.get(key)
+        if v:
+            parts.append(f"## {label}\n{v}")
+
+    if role in ("be_dev", "fe_dev"):
+        add("리더 작업지시(leader_report)", "leader_report")
+    elif role == "be_reviewer":
+        add("리더 작업지시", "leader_report")
+        add("BE 작업 결과(be_dev_report)", "be_dev_report")
+    elif role == "fe_reviewer":
+        add("리더 작업지시", "leader_report")
+        add("FE 작업 결과(fe_dev_report)", "fe_dev_report")
+    elif role == "leader_review":
+        add("리더 작업지시", "leader_report")
+        add("BE 결과", "be_dev_report")
+        add("FE 결과", "fe_dev_report")
+        add("BE 리뷰", "be_reviewer_report")
+        add("FE 리뷰", "fe_reviewer_report")
+    elif role == "qa":
+        add("리더 작업지시", "leader_report")
+        add("BE 결과", "be_dev_report")
+        add("FE 결과", "fe_dev_report")
+        add("리더 리뷰", "leader_review_report")
+    elif role == "leader_final":
+        add("리더 작업지시", "leader_report")
+        add("BE 결과", "be_dev_report")
+        add("FE 결과", "fe_dev_report")
+        add("BE 리뷰", "be_reviewer_report")
+        add("FE 리뷰", "fe_reviewer_report")
+        add("리더 리뷰", "leader_review_report")
+        add("QA 결과", "qa_report")
+
+    return "\n\n".join(parts) if parts else "(컨텍스트 없음)"
+
+
+# -- 노드 --------------------------------------------------------------------
+
+def make_leader_node(ctx: NodeContext):
+    async def leader_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node="leader")
+        msg = _build_user_message(state, "leader")
+        text, record = await _run_role(ctx=ctx, role="leader", user_message=msg, state=state)
+        d = parse_report_directives(text)
+        _emit("node_done", node="leader", be_required=d.be_required, fe_required=d.fe_required)
+        return {
+            "leader_report": text,
+            "be_required": bool(d.be_required) if d.be_required is not None else True,
+            "fe_required": bool(d.fe_required) if d.fe_required is not None else True,
+            "role_runs": [record],
+        }
+
+    return leader_node
+
+
+def _write_skipped(ctx: NodeContext, role: RoleName) -> None:
+    rc = ctx.roles[role]
+    rc.report_path.parent.mkdir(parents=True, exist_ok=True)
+    rc.report_path.write_text("SKIPPED", encoding="utf-8")
+
+
+def _make_dev_node(ctx: NodeContext, role: RoleName, required_key: str, report_key: str):
+    async def dev_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node=role)
+        if not state.get(required_key):
+            rc = ctx.roles[role]
+            _write_skipped(ctx, role)
+            _emit("node_skipped", node=role)
+            return {report_key: "SKIPPED", "role_runs": [_skip_record(role, rc.model, rc.provider)]}
+
+        msg = _build_user_message(state, role)
+        text, record = await _run_role(ctx=ctx, role=role, user_message=msg, state=state)
+        _emit("node_done", node=role)
+        return {report_key: text, "role_runs": [record]}
+
+    return dev_node
+
+
+def make_be_dev_node(ctx: NodeContext):
+    return _make_dev_node(ctx, "be_dev", "be_required", "be_dev_report")
+
+
+def make_fe_dev_node(ctx: NodeContext):
+    return _make_dev_node(ctx, "fe_dev", "fe_required", "fe_dev_report")
+
+
+def _make_reviewer_node(
+    ctx: NodeContext,
+    role: RoleName,
+    upstream_report_key: str,
+    report_key: str,
+):
+    async def reviewer_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node=role)
+        upstream = state.get(upstream_report_key)
+        if not upstream or upstream == "SKIPPED":
+            rc = ctx.roles[role]
+            _write_skipped(ctx, role)
+            _emit("node_skipped", node=role)
+            return {report_key: "SKIPPED", "role_runs": [_skip_record(role, rc.model, rc.provider)]}
+
+        msg = _build_user_message(state, role)
+        text, record = await _run_role(ctx=ctx, role=role, user_message=msg, state=state)
+        _emit("node_done", node=role)
+        return {report_key: text, "role_runs": [record]}
+
+    return reviewer_node
+
+
+def make_be_reviewer_node(ctx: NodeContext):
+    return _make_reviewer_node(ctx, "be_reviewer", "be_dev_report", "be_reviewer_report")
+
+
+def make_fe_reviewer_node(ctx: NodeContext):
+    return _make_reviewer_node(ctx, "fe_reviewer", "fe_dev_report", "fe_reviewer_report")
+
+
+def make_leader_review_node(ctx: NodeContext):
+    async def leader_review_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node="leader_review")
+        msg = _build_user_message(state, "leader_review")
+        text, record = await _run_role(
+            ctx=ctx, role="leader_review", user_message=msg, state=state
+        )
+        d = parse_report_directives(text)
+        rework = bool(d.rework_required)
+        targets = d.rework_targets or []
+        passes = state.get("rework_passes_used", 0)
+        # rework 한도 체크
+        can_rework = passes < ctx.max_rework_passes
+        _emit(
+            "node_done",
+            node="leader_review",
+            rework_required=rework,
+            rework_targets=targets,
+            passes_used=passes,
+            can_rework=can_rework,
+        )
+        return {
+            "leader_review_report": text,
+            "rework_required": rework and can_rework,
+            "rework_targets": targets,
+            "rework_passes_used": passes + (1 if rework and can_rework else 0),
+            "role_runs": [record],
+        }
+
+    return leader_review_node
+
+
+def make_qa_node(ctx: NodeContext):
+    async def qa_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node="qa")
+        msg = _build_user_message(state, "qa")
+        text, record = await _run_role(ctx=ctx, role="qa", user_message=msg, state=state)
+        _emit("node_done", node="qa")
+        return {"qa_report": text, "role_runs": [record]}
+
+    return qa_node
+
+
+def make_leader_final_node(ctx: NodeContext):
+    async def leader_final_node(state: CycleState) -> dict:
+        if _stop_check(state):
+            return {}
+        _emit("node_start", node="leader_final")
+        msg = _build_user_message(state, "leader_final")
+        text, record = await _run_role(
+            ctx=ctx, role="leader_final", user_message=msg, state=state
+        )
+        d = parse_report_directives(text)
+        decision = d.decision or "COMPLETED"
+        _emit("node_done", node="leader_final", decision=decision)
+        return {
+            "leader_final_report": text,
+            "final_decision": decision,
+            "role_runs": [record],
+        }
+
+    return leader_final_node

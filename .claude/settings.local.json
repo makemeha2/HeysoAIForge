@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uv --version)",
+      "Bash(uv init *)",
+      "Bash(uv sync *)",
+      "Bash(uv run *)",
+      "Bash(uv add *)",
+      "Bash(mkdir -p \"C:/Projects/HeysoDiary/HeysoDiaryDocs/docs/plans/sample_forge_smoke\")",
+      "Read(//c/Projects/HeysoDiary/HeysoDiaryDocs/docs/plans/**)",
+      "Bash(PYTHONIOENCODING=utf-8 uv run heyso-forge run --plan sample_forge_smoke --dry-run)",
+      "Bash(PYTHONIOENCODING=utf-8 uv run heyso-forge run --plan sample_forge_smoke --start-at qa --dry-run)",
+      "mcp__context7__resolve-library-id",
+      "mcp__context7__query-docs",
+      "Bash(git -C C:\\\\Projects\\\\HeysoDiary\\\\HeysoAiForge ls-files --others --exclude-standard)"
+    ]
+  }
+}
