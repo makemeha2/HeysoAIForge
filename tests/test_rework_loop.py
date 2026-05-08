@@ -105,7 +105,13 @@ async def test_be_fe_both_active_and_rework_loop(tmp_path: Path):
 
     llm = FactoryRoutingClient(dry_run=False)
     roles = build_role_configs(paths)
-    ctx = NodeContext(roles=roles, llm=llm, plan_dir=paths.plan_dir, max_rework_passes=2)
+    ctx = NodeContext(
+        roles=roles,
+        llm=llm,
+        plan_dir=paths.plan_dir,
+        max_rework_passes=2,
+        enable_tool_agents=False,
+    )
 
     db = paths.runtime_dir / "ckpt.sqlite"
     async with AsyncSqliteSaver.from_conn_string(str(db)) as saver:

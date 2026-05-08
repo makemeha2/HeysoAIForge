@@ -15,7 +15,9 @@ from pathlib import Path
 
 from langgraph.config import get_stream_writer
 
+from ..agents.dev_agent import build_dev_agent
 from ..config import RoleConfig, RoleName
+from ..git_capture import capture_git_artifacts
 from ..llm.client import LlmResult, RoutingLlmClient
 from ..prompts import build_prompt
 from ..reports import parse_report_directives
@@ -32,11 +34,13 @@ class NodeContext:
         llm: RoutingLlmClient,
         plan_dir: Path,
         max_rework_passes: int = 1,
+        enable_tool_agents: bool = True,
     ) -> None:
         self.roles = roles
         self.llm = llm
         self.plan_dir = plan_dir
         self.max_rework_passes = max_rework_passes
+        self.enable_tool_agents = enable_tool_agents
 
 
 # -- 공통 유틸 ----------------------------------------------------------------
@@ -126,6 +130,104 @@ def _skip_record(role: RoleName, model: str, provider: str) -> RoleRunRecord:
     }
 
 
+def _message_content(message) -> str:
+    content = getattr(message, "content", message)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if text:
+                    parts.append(str(text))
+            elif item is not None:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _count_tool_calls(messages: list) -> int:
+    total = 0
+    for msg in messages:
+        calls = getattr(msg, "tool_calls", None)
+        if calls:
+            total += len(calls)
+            continue
+        if getattr(msg, "type", "") == "tool":
+            total += 1
+    return total
+
+
+async def _run_dev_agent_role(
+    *,
+    ctx: NodeContext,
+    role: RoleName,
+    user_message: str,
+    state: CycleState,
+) -> tuple[str, RoleRunRecord]:
+    """Run a sandboxed tool-calling agent and capture git artifacts."""
+    rc = ctx.roles[role]
+    system_prompt = build_prompt(
+        rc, ctx.plan_dir, owner_directives=state.get("owner_directives", "")
+    )
+    _emit("agent_call_start", role=role, model=rc.model, provider=rc.provider)
+    started = time.perf_counter()
+    try:
+        agent = build_dev_agent(rc, system_prompt=system_prompt)
+        result = await agent.ainvoke(
+            {"messages": [("user", user_message)]},
+            {"recursion_limit": 80},
+        )
+        messages = list(result.get("messages", []))
+        text = _message_content(messages[-1]) if messages else ""
+        tool_calls = _count_tool_calls(messages)
+        diff_path, changed_path = capture_git_artifacts(rc)
+        if diff_path or changed_path:
+            _emit(
+                "git_artifacts_captured",
+                role=role,
+                diff_path=str(diff_path or ""),
+                changed_files_path=str(changed_path or ""),
+            )
+    except Exception as exc:
+        _emit("llm_error", role=role, error=str(exc))
+        record: RoleRunRecord = {
+            "role": role,
+            "model": rc.model,
+            "provider": rc.provider,
+            "status": "failed",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "elapsed_sec": time.perf_counter() - started,
+            "tool_calls": 0,
+            "error": str(exc),
+        }
+        return "", record
+
+    rc.report_path.parent.mkdir(parents=True, exist_ok=True)
+    rc.report_path.write_text(text, encoding="utf-8")
+    elapsed = time.perf_counter() - started
+    _emit(
+        "agent_call_done",
+        role=role,
+        model=rc.model,
+        elapsed_sec=round(elapsed, 2),
+        tool_calls=tool_calls,
+    )
+    record = {
+        "role": role,
+        "model": rc.model,
+        "provider": rc.provider,
+        "status": "done",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "elapsed_sec": elapsed,
+        "tool_calls": tool_calls,
+    }
+    return text, record
+
+
 def _build_user_message(state: CycleState, role: RoleName) -> str:
     """각 역할에 전달할 user 메시지(컨텍스트). plan_text + 선행 보고서들."""
     parts: list[str] = []
@@ -169,6 +271,29 @@ def _build_user_message(state: CycleState, role: RoleName) -> str:
     return "\n\n".join(parts) if parts else "(컨텍스트 없음)"
 
 
+def _append_diff_context(ctx: NodeContext, role: RoleName, message: str) -> str:
+    dev_role: RoleName | None = None
+    if role == "be_reviewer":
+        dev_role = "be_dev"
+    elif role == "fe_reviewer":
+        dev_role = "fe_dev"
+    if dev_role is None:
+        return message
+
+    diff_path = ctx.roles[dev_role].diff_path
+    changed_path = ctx.roles[dev_role].changed_files_path
+    sections: list[str] = [message]
+    if changed_path and changed_path.exists():
+        changed = changed_path.read_text(encoding="utf-8", errors="replace").strip()
+        sections.append(f"## 실제 변경 파일 목록\n```text\n{changed or '(변경 파일 없음)'}\n```")
+    if diff_path and diff_path.exists():
+        diff = diff_path.read_text(encoding="utf-8", errors="replace")
+        if len(diff) > 120_000:
+            diff = diff[:120_000] + "\n\n... (diff truncated) ..."
+        sections.append(f"## 실제 변경(diff)\n```diff\n{diff or '(diff 없음)'}\n```")
+    return "\n\n".join(sections)
+
+
 # -- 노드 --------------------------------------------------------------------
 
 def make_leader_node(ctx: NodeContext):
@@ -208,9 +333,18 @@ def _make_dev_node(ctx: NodeContext, role: RoleName, required_key: str, report_k
             return {report_key: "SKIPPED", "role_runs": [_skip_record(role, rc.model, rc.provider)]}
 
         msg = _build_user_message(state, role)
-        text, record = await _run_role(ctx=ctx, role=role, user_message=msg, state=state)
+        if state.get("dry_run") or not ctx.enable_tool_agents:
+            text, record = await _run_role(ctx=ctx, role=role, user_message=msg, state=state)
+        else:
+            text, record = await _run_dev_agent_role(
+                ctx=ctx, role=role, user_message=msg, state=state
+            )
         _emit("node_done", node=role)
-        return {report_key: text, "role_runs": [record]}
+        return {
+            report_key: text,
+            "role_runs": [record],
+            "tool_calls_used": record.get("tool_calls", 0) or 0,
+        }
 
     return dev_node
 
@@ -240,7 +374,7 @@ def _make_reviewer_node(
             _emit("node_skipped", node=role)
             return {report_key: "SKIPPED", "role_runs": [_skip_record(role, rc.model, rc.provider)]}
 
-        msg = _build_user_message(state, role)
+        msg = _append_diff_context(ctx, role, _build_user_message(state, role))
         text, record = await _run_role(ctx=ctx, role=role, user_message=msg, state=state)
         _emit("node_done", node=role)
         return {report_key: text, "role_runs": [record]}

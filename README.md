@@ -43,10 +43,17 @@ uv run heyso-forge inspect-decision --plan 260417_user_management
 
 | 변수 | 용도 |
 |---|---|
-| `CLAUDE_API_KEY` | claude-* 모델 호출 |
+| `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` | claude-* 모델 호출 |
 | `OPENAI_API_KEY` | gpt-* 모델 호출 |
 
 dry-run 모드에서는 모두 불필요.
+
+## BE/FE tool-calling 작업
+
+일반 실행에서 `be_dev` / `fe_dev`는 LangGraph ReAct agent로 동작하며,
+각각 `HeysoDiaryBackEnd` / `HeysoDiaryFrontEnd` 안에서만 파일/셸 도구를 사용할 수 있다.
+작업 후 `.runtime/git/{be,fe}_dev_diff.patch` 와
+`*_changed_files.txt`가 캡처되고, reviewer 입력에는 해당 diff가 자동 포함된다.
 
 ## 산출물 위치 (기존 PowerShell 도구와 호환)
 

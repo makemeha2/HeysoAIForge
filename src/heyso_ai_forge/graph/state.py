@@ -18,6 +18,7 @@ class RoleRunRecord(TypedDict, total=False):
     input_tokens: int
     output_tokens: int
     elapsed_sec: float
+    tool_calls: int
     error: str
 
 
@@ -55,6 +56,7 @@ class CycleState(TypedDict, total=False):
     # 실행 메타
     rework_passes_used: int
     role_runs: Annotated[list[RoleRunRecord], add]
+    tool_calls_used: Annotated[int, add]
     stop_requested: bool
     dry_run: bool
 
@@ -93,6 +95,7 @@ def initial_state(
         "final_decision": "",
         "rework_passes_used": 0,
         "role_runs": [],
+        "tool_calls_used": 0,
         "stop_requested": False,
         "dry_run": dry_run,
     }

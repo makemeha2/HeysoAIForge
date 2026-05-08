@@ -93,7 +93,9 @@ class AnthropicLlmClient:
         from anthropic import AsyncAnthropic
 
         self._client = AsyncAnthropic(
-            api_key=api_key or os.environ.get("CLAUDE_API_KEY")
+            api_key=api_key
+            or os.environ.get("ANTHROPIC_API_KEY")
+            or os.environ.get("CLAUDE_API_KEY")
         )
 
     async def complete(

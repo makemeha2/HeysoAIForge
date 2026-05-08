@@ -80,8 +80,8 @@ def _render_markdown(
     lines.append("")
     lines.append("## 역할별 실행 결과")
     lines.append("")
-    lines.append("| 역할 | 모델 | provider | 상태 | in tokens | out tokens | 초 |")
-    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+    lines.append("| 역할 | 모델 | provider | 상태 | in tokens | out tokens | tools | 초 |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     total_in = 0
     total_out = 0
     for r in role_runs:
@@ -90,6 +90,7 @@ def _render_markdown(
         lines.append(
             f"| {r.get('role','')} | {r.get('model','')} | {r.get('provider','')} | "
             f"{r.get('status','')} | {r.get('input_tokens',0)} | {r.get('output_tokens',0)} | "
+            f"{r.get('tool_calls',0)} | "
             f"{r.get('elapsed_sec',0):.1f} |"
         )
     lines.append("")
@@ -118,6 +119,7 @@ def _render_json(
         "totals": {
             "inputTokens": sum((r.get("input_tokens", 0) or 0) for r in role_runs),
             "outputTokens": sum((r.get("output_tokens", 0) or 0) for r in role_runs),
+            "toolCalls": sum((r.get("tool_calls", 0) or 0) for r in role_runs),
         },
         "reportFiles": {
             role: str(paths.reports_dir / fname)

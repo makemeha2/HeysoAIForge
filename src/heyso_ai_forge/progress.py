@@ -21,6 +21,7 @@ class RoleProgress:
     model: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    tool_calls: int = 0
     elapsed_sec: float = 0.0
     started_at: float | None = None
 
@@ -73,6 +74,10 @@ class ProgressMonitor:
             r = self._roles[node]
             r.model = event.get("model", "")
             self._set_status_line(f"[{_now()}] {node} ▶ {r.model} 호출 중…")
+        elif kind == "agent_call_start" and node in self._roles:
+            r = self._roles[node]
+            r.model = event.get("model", "")
+            self._set_status_line(f"[{_now()}] {node} ▶ {r.model} tool agent 실행 중")
         elif kind == "llm_delta" and node in self._roles:
             self._delta_buffer[node] = self._delta_buffer.get(node, 0) + len(event.get("text", ""))
         elif kind == "llm_call_done" and node in self._roles:
@@ -84,6 +89,15 @@ class ProgressMonitor:
                 f"[{_now()}] {node} ✓ in={r.input_tokens} out={r.output_tokens} "
                 f"({r.elapsed_sec:.1f}s)"
             )
+        elif kind == "agent_call_done" and node in self._roles:
+            r = self._roles[node]
+            r.tool_calls = event.get("tool_calls", 0)
+            r.elapsed_sec = event.get("elapsed_sec", 0)
+            self._set_status_line(
+                f"[{_now()}] {node} ✓ tools={r.tool_calls} ({r.elapsed_sec:.1f}s)"
+            )
+        elif kind == "git_artifacts_captured" and node in self._roles:
+            self._set_status_line(f"[{_now()}] {node} ⎇ git artifacts captured")
         elif kind == "node_skipped" and node in self._roles:
             self._roles[node].status = "skipped"
             self._set_status_line(f"[{_now()}] {node} ↷ skipped")
@@ -112,6 +126,7 @@ class ProgressMonitor:
         t.add_column("모델", style="magenta")
         t.add_column("in", justify="right")
         t.add_column("out", justify="right")
+        t.add_column("tools", justify="right")
         t.add_column("초", justify="right")
 
         status_styles = {
@@ -129,6 +144,7 @@ class ProgressMonitor:
                 rp.model,
                 str(rp.input_tokens or "-"),
                 str(rp.output_tokens or "-"),
+                str(rp.tool_calls or "-"),
                 f"{rp.elapsed_sec:.1f}" if rp.elapsed_sec else "-",
             )
 
