@@ -92,7 +92,9 @@ class AnthropicLlmClient:
     def __init__(self, api_key: str | None = None) -> None:
         from anthropic import AsyncAnthropic
 
-        self._client = AsyncAnthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
+        self._client = AsyncAnthropic(
+            api_key=api_key or os.environ.get("CLAUDE_API_KEY")
+        )
 
     async def complete(
         self,
@@ -157,7 +159,7 @@ class OpenAiLlmClient:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            max_tokens=max_tokens,
+            max_completion_tokens=max_tokens,
             stream=True,
             stream_options={"include_usage": True},
         )

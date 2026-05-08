@@ -43,7 +43,7 @@ uv run heyso-forge inspect-decision --plan 260417_user_management
 
 | 변수 | 용도 |
 |---|---|
-| `ANTHROPIC_API_KEY` | claude-* 모델 호출 |
+| `CLAUDE_API_KEY` | claude-* 모델 호출 |
 | `OPENAI_API_KEY` | gpt-* 모델 호출 |
 
 dry-run 모드에서는 모두 불필요.
