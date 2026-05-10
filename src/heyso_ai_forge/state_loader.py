@@ -93,6 +93,11 @@ def load_existing_state(
             state["fe_required"] = (
                 bool(d.fe_required) if d.fe_required is not None else True
             )
+        elif role == "leader_review":
+            d = parse_report_directives(text)
+            state["rework_required"] = bool(d.rework_required)
+            state["rework_targets"] = d.rework_targets or []
+            state["qa_allowed"] = d.qa_allowed is True
 
     if missing:
         raise FileNotFoundError(

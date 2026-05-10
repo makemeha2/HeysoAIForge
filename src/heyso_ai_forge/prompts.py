@@ -25,6 +25,23 @@ LEADER_SLIM_RULES = """\
 - 모호하거나 결정 불가한 항목은 추측해 채우지 말고 `OPEN_QUESTION:` 으로 명시한다.
 """
 
+REPORT_CONTROL_RULES = """\
+## 보고서 제어 블록 규칙 (필수 준수)
+- 모든 최종 보고서의 첫 줄은 반드시 `CONTROL:` 이어야 한다.
+- `CONTROL:` 바로 아래에 필요한 기계 판독 필드를 먼저 작성하고, 빈 줄 하나 뒤에 본문을 작성한다.
+- 예시:
+CONTROL:
+ROLE: <현재 역할명>
+BE_REQUIRED: true|false
+FE_REQUIRED: true|false
+REWORK_REQUIRED: true|false
+REWORK_TARGETS: none|be_dev|fe_dev|be_dev, fe_dev
+QA_ALLOWED: true|false
+DECISION: COMPLETED|REWORK_REQUIRED|BLOCKED
+- 해당 역할과 무관한 필드는 현재 판단 가능한 값으로 채운다. 모르겠으면 진행 허용 값으로 추측하지 말고 `false` 또는 `BLOCKED`를 사용한다.
+- `leader_review`는 QA가 진행해도 된다고 판단한 경우에만 `QA_ALLOWED: true`를 쓴다. 재작업이 필요하면 `QA_ALLOWED: false`와 `REWORK_REQUIRED: true`를 함께 쓴다.
+"""
+
 
 def _read(path: Path) -> str:
     try:
@@ -63,6 +80,8 @@ def build_prompt(
 
     if role_config.role in LEADER_ROLES:
         sections.append(LEADER_SLIM_RULES.rstrip())
+
+    sections.append(REPORT_CONTROL_RULES.rstrip())
 
     base_path = role_config.prompt_path
     if base_path.exists():

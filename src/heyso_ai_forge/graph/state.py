@@ -15,10 +15,11 @@ class RoleRunRecord(TypedDict, total=False):
     model: str
     provider: str
     status: str  # pending | running | done | skipped | failed
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
     elapsed_sec: float
     tool_calls: int
+    token_usage_unknown: bool
     error: str
 
 
@@ -51,7 +52,9 @@ class CycleState(TypedDict, total=False):
     fe_required: bool
     rework_required: bool
     rework_targets: list[str]
+    qa_allowed: bool
     final_decision: str  # COMPLETED | REWORK_REQUIRED | BLOCKED
+    blocked_reason: str
 
     # 실행 메타
     rework_passes_used: int
@@ -92,7 +95,9 @@ def initial_state(
         "fe_required": False,
         "rework_required": False,
         "rework_targets": [],
+        "qa_allowed": False,
         "final_decision": "",
+        "blocked_reason": "",
         "rework_passes_used": 0,
         "role_runs": [],
         "tool_calls_used": 0,

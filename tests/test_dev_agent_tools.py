@@ -40,8 +40,6 @@ def test_tools_reject_paths_outside_working_directory(tmp_path: Path):
 
 def test_tool_emits_start_and_done_events(tmp_path: Path, monkeypatch):
     """tool 호출 시 progress 이벤트가 emit 되어 monitor 의 tools 컬럼이 갱신된다."""
-    from heyso_ai_forge.agents import tools as tools_mod
-
     captured: list[dict] = []
 
     class FakeWriter:

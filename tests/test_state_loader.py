@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from heyso_ai_forge.config import build_role_configs
 from heyso_ai_forge.paths import resolve_plan_paths
 from heyso_ai_forge.state_loader import load_existing_state

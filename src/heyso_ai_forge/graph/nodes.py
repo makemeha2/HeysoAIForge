@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+import re
 
 from langgraph.config import get_stream_writer
 
@@ -67,6 +68,52 @@ def _logs_dir(state: CycleState) -> Path | None:
     p = Path(runtime) / "logs"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _tasks_dir(state: CycleState) -> Path | None:
+    runtime = state.get("runtime_dir")
+    if not runtime:
+        return None
+    run_id = state.get("run_id") or "run"
+    p = Path(runtime) / "tasks" / run_id
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _task_path(state: CycleState, filename: str) -> Path | None:
+    tasks = _tasks_dir(state)
+    if tasks is None:
+        return None
+    return tasks / filename
+
+
+def _read_task(state: CycleState, filename: str) -> str | None:
+    path = _task_path(state, filename)
+    if path and path.exists():
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    return None
+
+
+def _extract_fenced_task(text: str, filename: str) -> str | None:
+    marker = re.escape(filename)
+    pattern = re.compile(
+        rf"(?is)(?:^|\n).*?{marker}.*?\n```(?:markdown|md)?\s*\n(.*?)\n```"
+    )
+    match = pattern.search(text or "")
+    if match:
+        return match.group(1).strip() + "\n"
+    return None
+
+
+def _save_task_documents(state: CycleState, text: str, filenames: tuple[str, ...]) -> list[str]:
+    saved: list[str] = []
+    for filename in filenames:
+        content = _extract_fenced_task(text, filename)
+        path = _task_path(state, filename)
+        if content and path:
+            path.write_text(content, encoding="utf-8")
+            saved.append(filename)
+    return saved
 
 
 def _write_stdin_log(state: CycleState, role: RoleName, system: str, user: str) -> None:
@@ -210,6 +257,45 @@ def _count_tool_calls(messages: list) -> int:
     return total
 
 
+def _extract_token_usage(messages: list) -> tuple[int | None, int | None]:
+    input_tokens = 0
+    output_tokens = 0
+    found = False
+
+    for msg in messages:
+        usage = getattr(msg, "usage_metadata", None)
+        if isinstance(usage, dict):
+            in_value = usage.get("input_tokens")
+            out_value = usage.get("output_tokens")
+            if in_value is not None or out_value is not None:
+                input_tokens += int(in_value or 0)
+                output_tokens += int(out_value or 0)
+                found = True
+
+        response_metadata = getattr(msg, "response_metadata", None)
+        if isinstance(response_metadata, dict):
+            token_usage = response_metadata.get("token_usage") or response_metadata.get("usage")
+            if isinstance(token_usage, dict):
+                in_value = (
+                    token_usage.get("prompt_tokens")
+                    or token_usage.get("input_tokens")
+                    or token_usage.get("promptTokens")
+                )
+                out_value = (
+                    token_usage.get("completion_tokens")
+                    or token_usage.get("output_tokens")
+                    or token_usage.get("completionTokens")
+                )
+                if in_value is not None or out_value is not None:
+                    input_tokens += int(in_value or 0)
+                    output_tokens += int(out_value or 0)
+                    found = True
+
+    if not found:
+        return None, None
+    return input_tokens, output_tokens
+
+
 async def _run_dev_agent_role(
     *,
     ctx: NodeContext,
@@ -234,6 +320,7 @@ async def _run_dev_agent_role(
         messages = list(result.get("messages", []))
         text = _message_content(messages[-1]) if messages else ""
         tool_calls = _count_tool_calls(messages)
+        input_tokens, output_tokens = _extract_token_usage(messages)
         diff_path, changed_path = capture_git_artifacts(rc)
         if diff_path or changed_path:
             _emit(
@@ -276,12 +363,21 @@ async def _run_dev_agent_role(
         "model": rc.model,
         "provider": rc.provider,
         "status": "done",
-        "input_tokens": 0,
-        "output_tokens": 0,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "elapsed_sec": elapsed,
         "tool_calls": tool_calls,
+        "token_usage_unknown": input_tokens is None or output_tokens is None,
     }
     return text, record
+
+
+def _add_report_or_skip(parts: list[str], label: str, key: str, state: CycleState) -> None:
+    v = state.get(key)
+    if v == "SKIPPED":
+        parts.append(f"{label}: SKIPPED")
+    elif v:
+        parts.append(f"## {label}\n{v}")
 
 
 def _build_user_message(state: CycleState, role: RoleName) -> str:
@@ -296,31 +392,55 @@ def _build_user_message(state: CycleState, role: RoleName) -> str:
         if v:
             parts.append(f"## {label}\n{v}")
 
-    if role in ("be_dev", "fe_dev"):
-        add("리더 작업지시(leader_report)", "leader_report")
+    if role == "be_dev":
+        task = _read_task(
+            state,
+            "task_be_fix.md" if state.get("rework_required") else "task_be.md",
+        )
+        if task:
+            parts.append(f"## BE 작업지시\n{task}")
+        else:
+            add("리더 작업지시(leader_report)", "leader_report")
+    elif role == "fe_dev":
+        task = _read_task(
+            state,
+            "task_fe_fix.md" if state.get("rework_required") else "task_fe.md",
+        )
+        if task:
+            parts.append(f"## FE 작업지시\n{task}")
+        else:
+            add("리더 작업지시(leader_report)", "leader_report")
     elif role == "be_reviewer":
-        add("리더 작업지시", "leader_report")
+        task = _read_task(state, "task_be_fix.md" if state.get("rework_required") else "task_be.md")
+        if task:
+            parts.append(f"## BE 작업지시\n{task}")
+        else:
+            add("리더 작업지시", "leader_report")
         add("BE 작업 결과(be_dev_report)", "be_dev_report")
     elif role == "fe_reviewer":
-        add("리더 작업지시", "leader_report")
+        task = _read_task(state, "task_fe_fix.md" if state.get("rework_required") else "task_fe.md")
+        if task:
+            parts.append(f"## FE 작업지시\n{task}")
+        else:
+            add("리더 작업지시", "leader_report")
         add("FE 작업 결과(fe_dev_report)", "fe_dev_report")
     elif role == "leader_review":
         add("리더 작업지시", "leader_report")
-        add("BE 결과", "be_dev_report")
-        add("FE 결과", "fe_dev_report")
-        add("BE 리뷰", "be_reviewer_report")
-        add("FE 리뷰", "fe_reviewer_report")
+        _add_report_or_skip(parts, "BE 결과", "be_dev_report", state)
+        _add_report_or_skip(parts, "FE 결과", "fe_dev_report", state)
+        _add_report_or_skip(parts, "BE 리뷰", "be_reviewer_report", state)
+        _add_report_or_skip(parts, "FE 리뷰", "fe_reviewer_report", state)
     elif role == "qa":
         add("리더 작업지시", "leader_report")
-        add("BE 결과", "be_dev_report")
-        add("FE 결과", "fe_dev_report")
+        _add_report_or_skip(parts, "BE 결과", "be_dev_report", state)
+        _add_report_or_skip(parts, "FE 결과", "fe_dev_report", state)
         add("리더 리뷰", "leader_review_report")
     elif role == "leader_final":
         add("리더 작업지시", "leader_report")
-        add("BE 결과", "be_dev_report")
-        add("FE 결과", "fe_dev_report")
-        add("BE 리뷰", "be_reviewer_report")
-        add("FE 리뷰", "fe_reviewer_report")
+        _add_report_or_skip(parts, "BE 결과", "be_dev_report", state)
+        _add_report_or_skip(parts, "FE 결과", "fe_dev_report", state)
+        _add_report_or_skip(parts, "BE 리뷰", "be_reviewer_report", state)
+        _add_report_or_skip(parts, "FE 리뷰", "fe_reviewer_report", state)
         add("리더 리뷰", "leader_review_report")
         add("QA 결과", "qa_report")
 
@@ -359,8 +479,15 @@ def make_leader_node(ctx: NodeContext):
         _emit("node_start", node="leader")
         msg = _build_user_message(state, "leader")
         text, record = await _run_role(ctx=ctx, role="leader", user_message=msg, state=state)
+        saved_tasks = _save_task_documents(state, text, ("task_be.md", "task_fe.md"))
         d = parse_report_directives(text)
-        _emit("node_done", node="leader", be_required=d.be_required, fe_required=d.fe_required)
+        _emit(
+            "node_done",
+            node="leader",
+            be_required=d.be_required,
+            fe_required=d.fe_required,
+            saved_tasks=",".join(saved_tasks),
+        )
         return {
             "leader_report": text,
             "be_required": bool(d.be_required) if d.be_required is not None else True,
@@ -462,24 +589,40 @@ def make_leader_review_node(ctx: NodeContext):
         text, record = await _run_role(
             ctx=ctx, role="leader_review", user_message=msg, state=state
         )
+        saved_tasks = _save_task_documents(state, text, ("task_be_fix.md", "task_fe_fix.md"))
         d = parse_report_directives(text)
         rework = bool(d.rework_required)
         targets = d.rework_targets or []
         passes = state.get("rework_passes_used", 0)
         # rework 한도 체크
         can_rework = passes < ctx.max_rework_passes
+        blocked_reason = ""
+        if rework and not targets:
+            blocked_reason = "REWORK_REQUIRED is true but REWORK_TARGETS is empty"
+        elif rework and not can_rework:
+            blocked_reason = "max rework passes exhausted"
+        elif not rework and d.qa_allowed is not True:
+            blocked_reason = "QA_ALLOWED is not true"
+        if saved_tasks and not rework:
+            blocked_reason = blocked_reason or "fix task was generated without REWORK_REQUIRED true"
         _emit(
             "node_done",
             node="leader_review",
             rework_required=rework,
             rework_targets=targets,
+            qa_allowed=d.qa_allowed,
             passes_used=passes,
             can_rework=can_rework,
+            blocked_reason=blocked_reason,
+            saved_tasks=",".join(saved_tasks),
         )
         return {
             "leader_review_report": text,
-            "rework_required": rework and can_rework,
+            "rework_required": rework and can_rework and not blocked_reason,
             "rework_targets": targets,
+            "qa_allowed": d.qa_allowed is True and not rework and not blocked_reason,
+            "blocked_reason": blocked_reason,
+            "final_decision": "BLOCKED" if blocked_reason else "",
             "rework_passes_used": passes + (1 if rework and can_rework else 0),
             "role_runs": [record],
         }
@@ -491,6 +634,11 @@ def make_qa_node(ctx: NodeContext):
     async def qa_node(state: CycleState) -> dict:
         if _stop_check(state):
             return {}
+        if not state.get("qa_allowed"):
+            rc = ctx.roles["qa"]
+            _write_skipped(ctx, "qa")
+            _emit("node_skipped", node="qa", reason="qa_not_allowed")
+            return {"qa_report": "SKIPPED", "role_runs": [_skip_record("qa", rc.model, rc.provider)]}
         _emit("node_start", node="qa")
         msg = _build_user_message(state, "qa")
         text, record = await _run_role(ctx=ctx, role="qa", user_message=msg, state=state)

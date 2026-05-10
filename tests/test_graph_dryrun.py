@@ -10,7 +10,7 @@ from heyso_ai_forge.config import build_role_configs
 from heyso_ai_forge.graph.builder import build_graph
 from heyso_ai_forge.graph.nodes import NodeContext
 from heyso_ai_forge.graph.state import initial_state
-from heyso_ai_forge.llm.client import RoutingLlmClient
+from heyso_ai_forge.llm.client import MockLlmClient, RoutingLlmClient
 from heyso_ai_forge.paths import resolve_plan_paths
 
 
@@ -85,3 +85,212 @@ async def test_full_cycle_dry_run(tmp_path: Path):
     assert (paths.logs_dir / "leader.t1.out.log").exists()
     assert (paths.logs_dir / "qa.t1.stdin.txt").exists()
     assert (paths.logs_dir / "qa.t1.out.log").exists()
+
+
+class BeOnlyFactory:
+    def __call__(self, model: str, system: str, user: str) -> str:
+        if "QA 결과" in user:
+            return "CONTROL:\nROLE: leader_final\nDECISION: COMPLETED\n\n# Final\n"
+        if "BE 리뷰" in user or "FE 리뷰" in user:
+            return (
+                "CONTROL:\n"
+                "ROLE: leader_review\n"
+                "BE_REQUIRED: true\n"
+                "FE_REQUIRED: false\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: true\n"
+                "DECISION: COMPLETED\n\n"
+                "# Leader Review\n"
+            )
+        if "BE 작업 결과" in user:
+            return "CONTROL:\nROLE: be_reviewer\nDECISION: COMPLETED\n\n# BE Review\n"
+        if "리더 작업지시" in user and "BE 프롬프트" in system:
+            return "CONTROL:\nROLE: be_dev\nDECISION: COMPLETED\n\n# BE Dev\n"
+        if "리더 리뷰" in user:
+            return "CONTROL:\nROLE: qa\nDECISION: COMPLETED\n\n# QA\n"
+        return (
+            "CONTROL:\n"
+            "ROLE: leader\n"
+            "BE_REQUIRED: true\n"
+            "FE_REQUIRED: false\n"
+            "REWORK_REQUIRED: false\n"
+            "REWORK_TARGETS: none\n"
+            "QA_ALLOWED: false\n"
+            "DECISION: COMPLETED\n\n"
+            "# Leader\n"
+        )
+
+
+class FeOnlyFactory:
+    def __call__(self, model: str, system: str, user: str) -> str:
+        if "QA 결과" in user:
+            return "CONTROL:\nROLE: leader_final\nDECISION: COMPLETED\n\n# Final\n"
+        if "BE 리뷰" in user or "FE 리뷰" in user:
+            return (
+                "CONTROL:\n"
+                "ROLE: leader_review\n"
+                "BE_REQUIRED: false\n"
+                "FE_REQUIRED: true\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: true\n"
+                "DECISION: COMPLETED\n\n"
+                "# Leader Review\n"
+            )
+        if "FE 작업 결과" in user:
+            return "CONTROL:\nROLE: fe_reviewer\nDECISION: COMPLETED\n\n# FE Review\n"
+        if "리더 작업지시" in user and "FE 프롬프트" in system:
+            return "CONTROL:\nROLE: fe_dev\nDECISION: COMPLETED\n\n# FE Dev\n"
+        if "리더 리뷰" in user:
+            return "CONTROL:\nROLE: qa\nDECISION: COMPLETED\n\n# QA\n"
+        return (
+            "CONTROL:\n"
+            "ROLE: leader\n"
+            "BE_REQUIRED: false\n"
+            "FE_REQUIRED: true\n"
+            "REWORK_REQUIRED: false\n"
+            "REWORK_TARGETS: none\n"
+            "QA_ALLOWED: false\n"
+            "DECISION: COMPLETED\n\n"
+            "# Leader\n"
+        )
+
+
+async def _run_with_factory(tmp_path: Path, factory):
+    plan_name = "sample"
+    _make_plan_dir(tmp_path)
+    paths = resolve_plan_paths(plan_name, root=tmp_path)
+    paths.ensure()
+    mock = MockLlmClient(response_factory=factory)
+
+    class FactoryRoutingClient(RoutingLlmClient):
+        async def complete(self, *, model, system, user, on_delta=None, max_tokens=8192):
+            return await mock.complete(
+                model=model, system=system, user=user, on_delta=on_delta, max_tokens=max_tokens
+            )
+
+    roles = build_role_configs(paths)
+    llm = FactoryRoutingClient(dry_run=False)
+    ctx = NodeContext(roles=roles, llm=llm, plan_dir=paths.plan_dir, enable_tool_agents=False)
+
+    db = paths.runtime_dir / "ckpt_factory.sqlite"
+    async with AsyncSqliteSaver.from_conn_string(str(db)) as saver:
+        graph = build_graph(ctx, checkpointer=saver)
+        config = {"configurable": {"thread_id": f"{plan_name}:factory"}}
+        state = initial_state(
+            plan_name=plan_name,
+            run_id="factory",
+            plan_dir=paths.plan_dir,
+            reports_dir=paths.reports_dir,
+            runtime_dir=paths.runtime_dir,
+            owner_directives="",
+            plan_text="실행 목표.",
+            dry_run=False,
+        )
+        async for _mode, _payload in graph.astream(
+            state, config=config, stream_mode=["updates", "custom"]
+        ):
+            pass
+        return paths, (await graph.aget_state(config)).values
+
+
+@pytest.mark.asyncio
+async def test_be_only_flow_skips_fe_chain_and_reaches_final(tmp_path: Path):
+    paths, snap = await _run_with_factory(tmp_path, BeOnlyFactory())
+
+    assert snap["be_required"] is True
+    assert snap["fe_required"] is False
+    assert snap["be_dev_report"] != "SKIPPED"
+    assert snap["be_reviewer_report"] != "SKIPPED"
+    assert snap["fe_dev_report"] == "SKIPPED"
+    assert snap["fe_reviewer_report"] == "SKIPPED"
+    assert snap["qa_allowed"] is True
+    assert snap["final_decision"] == "COMPLETED"
+    stdin = (paths.logs_dir / "leader_review.factory.stdin.txt").read_text(encoding="utf-8")
+    assert "FE 결과: SKIPPED" in stdin
+    assert "## FE 결과\nSKIPPED" not in stdin
+
+
+@pytest.mark.asyncio
+async def test_fe_only_flow_skips_be_chain_and_reaches_final(tmp_path: Path):
+    paths, snap = await _run_with_factory(tmp_path, FeOnlyFactory())
+
+    assert snap["be_required"] is False
+    assert snap["fe_required"] is True
+    assert snap["be_dev_report"] == "SKIPPED"
+    assert snap["be_reviewer_report"] == "SKIPPED"
+    assert snap["fe_dev_report"] != "SKIPPED"
+    assert snap["fe_reviewer_report"] != "SKIPPED"
+    assert snap["qa_allowed"] is True
+    assert snap["final_decision"] == "COMPLETED"
+    stdin = (paths.logs_dir / "leader_review.factory.stdin.txt").read_text(encoding="utf-8")
+    assert "BE 결과: SKIPPED" in stdin
+    assert "## BE 결과\nSKIPPED" not in stdin
+
+
+class QaBlockedFactory(BeOnlyFactory):
+    def __call__(self, model: str, system: str, user: str) -> str:
+        if "BE 리뷰" in user or "FE 리뷰" in user:
+            return (
+                "CONTROL:\n"
+                "ROLE: leader_review\n"
+                "BE_REQUIRED: true\n"
+                "FE_REQUIRED: false\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: false\n"
+                "DECISION: BLOCKED\n\n"
+                "# Leader Review\n"
+            )
+        return super().__call__(model, system, user)
+
+
+@pytest.mark.asyncio
+async def test_qa_not_allowed_blocks_before_qa(tmp_path: Path):
+    paths, snap = await _run_with_factory(tmp_path, QaBlockedFactory())
+
+    assert snap["final_decision"] == "BLOCKED"
+    assert snap["blocked_reason"] == "QA_ALLOWED is not true"
+    assert snap.get("qa_report") is None
+    assert not (paths.logs_dir / "qa.factory.stdin.txt").exists()
+
+
+class TaskExtractionFactory(BeOnlyFactory):
+    def __call__(self, model: str, system: str, user: str) -> str:
+        if "리더 작업지시" not in user and "BE 결과" not in user:
+            return (
+                "CONTROL:\n"
+                "ROLE: leader\n"
+                "BE_REQUIRED: true\n"
+                "FE_REQUIRED: false\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: false\n"
+                "DECISION: COMPLETED\n\n"
+                "## Backend (`task_be.md`)\n"
+                "```markdown\n"
+                "# BE TASK ONLY\n"
+                "- backend specific\n"
+                "```\n\n"
+                "## Frontend (`task_fe.md`)\n"
+                "```markdown\n"
+                "# FE TASK ONLY\n"
+                "- frontend specific\n"
+                "```\n"
+            )
+        return super().__call__(model, system, user)
+
+
+@pytest.mark.asyncio
+async def test_leader_tasks_are_saved_and_used_for_dev_prompt(tmp_path: Path):
+    paths, _snap = await _run_with_factory(tmp_path, TaskExtractionFactory())
+
+    task_be = paths.tasks_dir / "factory" / "task_be.md"
+    task_fe = paths.tasks_dir / "factory" / "task_fe.md"
+    assert task_be.exists()
+    assert task_fe.exists()
+    assert "BE TASK ONLY" in task_be.read_text(encoding="utf-8")
+    be_stdin = (paths.logs_dir / "be_dev.factory.stdin.txt").read_text(encoding="utf-8")
+    assert "BE TASK ONLY" in be_stdin
+    assert "FE TASK ONLY" not in be_stdin

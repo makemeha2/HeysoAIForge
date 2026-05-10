@@ -10,6 +10,10 @@ from .state import CycleState
 
 
 def route_after_leader_review(state: CycleState):
+    if state.get("blocked_reason"):
+        return "blocked"
     if state.get("rework_required"):
         return ["be_dev", "fe_dev"]
-    return "qa"
+    if state.get("qa_allowed"):
+        return "qa"
+    return "blocked"

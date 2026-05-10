@@ -10,7 +10,7 @@ import asyncio
 import os
 import time
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable, Protocol
+from typing import Callable, Protocol
 
 from ..config import resolve_provider
 
@@ -79,6 +79,14 @@ def _default_mock_factory(model: str, system: str, user: str) -> str:
             role_hint = line.strip("# ").strip()
             break
     return (
+        "CONTROL:\n"
+        "ROLE: mock\n"
+        "BE_REQUIRED: false\n"
+        "FE_REQUIRED: false\n"
+        "REWORK_REQUIRED: false\n"
+        "REWORK_TARGETS: none\n"
+        "QA_ALLOWED: true\n"
+        "DECISION: COMPLETED\n\n"
         f"# (MOCK 응답 — {model})\n"
         f"역할 힌트: {role_hint or 'unknown'}\n\n"
         "Decision: COMPLETED\n"

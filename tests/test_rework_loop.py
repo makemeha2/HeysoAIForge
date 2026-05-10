@@ -36,22 +36,6 @@ class ReworkAwareMockFactory:
         self.leader_review_calls = 0
 
     def __call__(self, model: str, system: str, user: str) -> str:
-        # system 첫 5줄에서 역할 힌트 추정
-        hint = ""
-        for line in (system or "").splitlines()[:10]:
-            if "backend" in line.lower() or "be_dev" in line.lower() or "prompt_backend" in line.lower():
-                hint = "be_dev"
-                break
-            if "frontend" in line.lower() or "fe_dev" in line.lower() or "prompt_frontend" in line.lower():
-                hint = "fe_dev"
-                break
-            if "reviewer" in line.lower() or "be_reviewer" in line.lower():
-                hint = "reviewer"
-                break
-            if "qa" in line.lower() or "prompt_qa" in line.lower():
-                hint = "qa"
-                break
-
         # leader_review 여부는 user 컨텍스트로 구분
         is_leader_review = "리더 리뷰" in user or "BE 리뷰" in user or "FE 리뷰" in user
 
@@ -59,16 +43,26 @@ class ReworkAwareMockFactory:
             self.leader_review_calls += 1
             if self.leader_review_calls == 1:
                 return (
-                    "# Leader Review (1st pass)\n"
+                    "CONTROL:\n"
+                    "ROLE: leader_review\n"
+                    "BE_REQUIRED: true\n"
+                    "FE_REQUIRED: true\n"
                     "REWORK_REQUIRED: true\n"
                     "REWORK_TARGETS: be_dev, fe_dev\n"
+                    "QA_ALLOWED: false\n"
+                    "DECISION: REWORK_REQUIRED\n\n"
+                    "# Leader Review (1st pass)\n"
                 )
             return (
-                "# Leader Review (final)\n"
-                "REWORK_REQUIRED: false\n"
-                "Decision: COMPLETED\n"
+                "CONTROL:\n"
+                "ROLE: leader_review\n"
                 "BE_REQUIRED: true\n"
                 "FE_REQUIRED: true\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: true\n"
+                "DECISION: COMPLETED\n\n"
+                "# Leader Review (final)\n"
             )
 
         # leader (첫 진입: user가 plan.md만 있고 review 컨텍스트 없음)
@@ -142,7 +136,7 @@ async def test_be_fe_both_active_and_rework_loop(tmp_path: Path):
     assert snap.get("be_dev_report") not in (None, "SKIPPED"), \
         f"be_dev_report was SKIPPED. snap={snap.get('be_dev_report')}"
     assert snap.get("fe_dev_report") not in (None, "SKIPPED"), \
-        f"fe_dev_report was SKIPPED."
+        "fe_dev_report was SKIPPED."
     assert snap.get("be_reviewer_report") not in (None, "SKIPPED")
     assert snap.get("fe_reviewer_report") not in (None, "SKIPPED")
 
@@ -174,11 +168,27 @@ class BeOnlyReworkFactory:
             self.leader_review_calls += 1
             if self.leader_review_calls == 1:
                 return (
-                    "# LR 1\n"
+                    "CONTROL:\n"
+                    "ROLE: leader_review\n"
+                    "BE_REQUIRED: true\n"
+                    "FE_REQUIRED: true\n"
                     "REWORK_REQUIRED: true\n"
                     "REWORK_TARGETS: be_dev\n"
+                    "QA_ALLOWED: false\n"
+                    "DECISION: REWORK_REQUIRED\n\n"
+                    "# LR 1\n"
                 )
-            return "# LR final\nREWORK_REQUIRED: false\nDecision: COMPLETED\n"
+            return (
+                "CONTROL:\n"
+                "ROLE: leader_review\n"
+                "BE_REQUIRED: true\n"
+                "FE_REQUIRED: true\n"
+                "REWORK_REQUIRED: false\n"
+                "REWORK_TARGETS: none\n"
+                "QA_ALLOWED: true\n"
+                "DECISION: COMPLETED\n\n"
+                "# LR final\n"
+            )
 
         if "리더 리뷰" not in user and "BE 결과" not in user and "리더 작업지시" not in user:
             return "# Leader\nBE_REQUIRED: true\nFE_REQUIRED: true\n"

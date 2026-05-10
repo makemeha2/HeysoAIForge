@@ -21,6 +21,7 @@ class PlanPaths:
     status_dir: Path
     logs_dir: Path
     git_dir: Path
+    tasks_dir: Path
     dashboard_dir: Path
     runs_dir: Path
     backend: Path
@@ -35,6 +36,7 @@ class PlanPaths:
             self.status_dir,
             self.logs_dir,
             self.git_dir,
+            self.tasks_dir,
             self.dashboard_dir,
             self.runs_dir,
         ):
@@ -60,6 +62,7 @@ def resolve_plan_paths(plan_name: str, root: Path | None = None) -> PlanPaths:
         status_dir=runtime / "status",
         logs_dir=runtime / "logs",
         git_dir=runtime / "git",
+        tasks_dir=runtime / "tasks",
         dashboard_dir=runtime / "dashboard",
         runs_dir=runtime / "runs",
         backend=root / "HeysoDiaryBackEnd",

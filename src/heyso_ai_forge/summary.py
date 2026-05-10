@@ -27,8 +27,6 @@ def write_cycle_summary(
     json_path.parent.mkdir(parents=True, exist_ok=True)
 
     role_runs: list[RoleRunRecord] = list(state.get("role_runs", []))
-    final_decision = state.get("final_decision") or "(미정)"
-
     md_path.write_text(_render_markdown(state, role_runs, started_at, finished_at), encoding="utf-8")
     json_path.write_text(
         json.dumps(
@@ -75,6 +73,9 @@ def _render_markdown(
     lines.append(f"- duration: {(finished_at - started_at).total_seconds():.1f}s")
     lines.append(f"- decision: **{state.get('final_decision') or '(미정)'}**")
     lines.append(f"- rework_passes_used: {state.get('rework_passes_used', 0)}")
+    lines.append(f"- qa_allowed: {bool(state.get('qa_allowed'))}")
+    if state.get("blocked_reason"):
+        lines.append(f"- blocked_reason: {state.get('blocked_reason')}")
     if state.get("stop_requested"):
         lines.append("- ⚠️ stop_requested: True (graceful 중단)")
     lines.append("")
@@ -84,19 +85,31 @@ def _render_markdown(
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     total_in = 0
     total_out = 0
+    unknown_roles: list[str] = []
     for r in role_runs:
-        total_in += r.get("input_tokens", 0) or 0
-        total_out += r.get("output_tokens", 0) or 0
+        in_tokens = r.get("input_tokens")
+        out_tokens = r.get("output_tokens")
+        if in_tokens is None or out_tokens is None or r.get("token_usage_unknown"):
+            unknown_roles.append(r.get("role", ""))
+        else:
+            total_in += in_tokens or 0
+            total_out += out_tokens or 0
         lines.append(
             f"| {r.get('role','')} | {r.get('model','')} | {r.get('provider','')} | "
-            f"{r.get('status','')} | {r.get('input_tokens',0)} | {r.get('output_tokens',0)} | "
+            f"{r.get('status','')} | {_fmt_tokens(in_tokens)} | {_fmt_tokens(out_tokens)} | "
             f"{r.get('tool_calls',0)} | "
             f"{r.get('elapsed_sec',0):.1f} |"
         )
     lines.append("")
     lines.append(f"**총 입력 토큰**: {total_in}  /  **총 출력 토큰**: {total_out}")
+    if unknown_roles:
+        lines.append(f"**토큰 집계 불가 역할**: {', '.join(r for r in unknown_roles if r)}")
     lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def _fmt_tokens(value: int | None) -> str:
+    return "unknown" if value is None else str(value)
 
 
 def _render_json(
@@ -114,13 +127,30 @@ def _render_json(
         "durationSec": (finished_at - started_at).total_seconds(),
         "finalDecision": state.get("final_decision") or None,
         "reworkPassesUsed": state.get("rework_passes_used", 0),
+        "qaAllowed": bool(state.get("qa_allowed")),
+        "blockedReason": state.get("blocked_reason") or None,
         "stopRequested": bool(state.get("stop_requested")),
         "agents": [dict(r) for r in role_runs],
         "totals": {
-            "inputTokens": sum((r.get("input_tokens", 0) or 0) for r in role_runs),
-            "outputTokens": sum((r.get("output_tokens", 0) or 0) for r in role_runs),
+            "inputTokens": sum(
+                (r.get("input_tokens") or 0)
+                for r in role_runs
+                if not r.get("token_usage_unknown") and r.get("input_tokens") is not None
+            ),
+            "outputTokens": sum(
+                (r.get("output_tokens") or 0)
+                for r in role_runs
+                if not r.get("token_usage_unknown") and r.get("output_tokens") is not None
+            ),
             "toolCalls": sum((r.get("tool_calls", 0) or 0) for r in role_runs),
         },
+        "unknownTokenRoles": [
+            r.get("role", "")
+            for r in role_runs
+            if r.get("token_usage_unknown")
+            or r.get("input_tokens") is None
+            or r.get("output_tokens") is None
+        ],
         "reportFiles": {
             role: str(paths.reports_dir / fname)
             for role, fname in _REPORT_FILES.items()

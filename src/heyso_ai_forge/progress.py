@@ -6,7 +6,7 @@ LangGraph custom stream 의 이벤트(``{"event":..., "node":..., ...}``)를
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from rich.console import Console
 from rich.live import Live

@@ -75,7 +75,7 @@ def build_graph(ctx: NodeContext, *, checkpointer=None, start_at: str = "leader"
     g.add_conditional_edges(
         "leader_review",
         route_after_leader_review,
-        {"be_dev": "be_dev", "fe_dev": "fe_dev", "qa": "qa"},
+        {"be_dev": "be_dev", "fe_dev": "fe_dev", "qa": "qa", "blocked": END},
     )
 
     g.add_edge("qa", "leader_final")

@@ -1,29 +1,37 @@
-"""Role-report directive parsing.
-
-Ports the regex-based directive extraction from agent-common.ps1
-``Get-ReportDirectives``.
-"""
+"""Role-report control directive parsing."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
-_DECISION_RE = re.compile(r"^\s*Decision\s*:\s*(\S.*?)\s*$", re.IGNORECASE)
-_BE_RE = re.compile(r"^\s*BE_REQUIRED\s*:\s*(\S+)\s*$", re.IGNORECASE)
-_FE_RE = re.compile(r"^\s*FE_REQUIRED\s*:\s*(\S+)\s*$", re.IGNORECASE)
-_REWORK_RE = re.compile(r"^\s*REWORK_REQUIRED\s*:\s*(\S+)\s*$", re.IGNORECASE)
-_REWORK_TARGETS_RE = re.compile(r"^\s*REWORK_TARGETS\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_CONTROL_RE = re.compile(r"^\s*CONTROL\s*:\s*$", re.IGNORECASE)
+_KEY_VALUE_RE = re.compile(r"^\s*([A-Z_]+|Decision)\s*:\s*(.*?)\s*$", re.IGNORECASE)
 
 VALID_DECISIONS = {"COMPLETED", "REWORK_REQUIRED", "BLOCKED"}
+CONTROL_KEYS = {
+    "ROLE",
+    "BE_REQUIRED",
+    "FE_REQUIRED",
+    "REWORK_REQUIRED",
+    "REWORK_TARGETS",
+    "QA_ALLOWED",
+    "DECISION",
+}
 
 
 @dataclass
-class ReportDirectives:
+class ControlDirectives:
+    has_control_block: bool = False
+    role: str | None = None
     decision: str | None = None
     be_required: bool | None = None
     fe_required: bool | None = None
     rework_required: bool | None = None
     rework_targets: list[str] | None = None
+    qa_allowed: bool | None = None
+
+
+ReportDirectives = ControlDirectives
 
 
 def _to_bool(token: str) -> bool | None:
@@ -35,39 +43,62 @@ def _to_bool(token: str) -> bool | None:
     return None
 
 
-def parse_report_directives(text: str) -> ReportDirectives:
-    directives = ReportDirectives()
+def _to_targets(raw: str) -> list[str]:
+    value = raw.strip()
+    if not value or value.lower().rstrip(",;") in {"none", "null", "n/a", "-"}:
+        return []
+    return [t.strip() for t in re.split(r"[,\s]+", value) if t.strip()]
+
+
+def _apply_directive(directives: ControlDirectives, key: str, value: str) -> None:
+    k = key.strip().upper()
+    if k == "ROLE" and directives.role is None:
+        directives.role = value.strip() or None
+    elif k == "DECISION" and directives.decision is None:
+        decision = value.strip().upper().rstrip(".,;:")
+        if decision in VALID_DECISIONS:
+            directives.decision = decision
+    elif k == "BE_REQUIRED" and directives.be_required is None:
+        directives.be_required = _to_bool(value)
+    elif k == "FE_REQUIRED" and directives.fe_required is None:
+        directives.fe_required = _to_bool(value)
+    elif k == "REWORK_REQUIRED" and directives.rework_required is None:
+        directives.rework_required = _to_bool(value)
+    elif k == "REWORK_TARGETS" and directives.rework_targets is None:
+        directives.rework_targets = _to_targets(value)
+    elif k == "QA_ALLOWED" and directives.qa_allowed is None:
+        directives.qa_allowed = _to_bool(value)
+
+
+def parse_report_directives(text: str) -> ControlDirectives:
+    directives = ControlDirectives()
     if not text:
         return directives
 
-    for line in text.splitlines():
-        if directives.decision is None:
-            m = _DECISION_RE.match(line)
-            if m:
-                value = m.group(1).strip().upper().rstrip(".,;:")
-                if value in VALID_DECISIONS:
-                    directives.decision = value
-                continue
-        if directives.be_required is None:
-            m = _BE_RE.match(line)
-            if m:
-                directives.be_required = _to_bool(m.group(1))
-                continue
-        if directives.fe_required is None:
-            m = _FE_RE.match(line)
-            if m:
-                directives.fe_required = _to_bool(m.group(1))
-                continue
-        if directives.rework_required is None:
-            m = _REWORK_RE.match(line)
-            if m:
-                directives.rework_required = _to_bool(m.group(1))
-                continue
-        if directives.rework_targets is None:
-            m = _REWORK_TARGETS_RE.match(line)
-            if m:
-                raw = m.group(1)
-                tokens = [t.strip() for t in re.split(r"[,\s]+", raw) if t.strip()]
-                directives.rework_targets = tokens
+    lines = text.splitlines()
+    first_idx = next((i for i, line in enumerate(lines) if line.strip()), None)
+    if first_idx is None:
+        return directives
+
+    if _CONTROL_RE.match(lines[first_idx]):
+        directives.has_control_block = True
+        for line in lines[first_idx + 1 :]:
+            if not line.strip():
+                break
+            m = _KEY_VALUE_RE.match(line)
+            if not m:
+                break
+            key = m.group(1).strip().upper()
+            if key not in CONTROL_KEYS:
+                break
+            _apply_directive(directives, key, m.group(2))
+        return directives
+
+    # Legacy compatibility: old reports had directives anywhere in the report.
+    for line in lines:
+        m = _KEY_VALUE_RE.match(line)
+        if not m:
+            continue
+        _apply_directive(directives, m.group(1), m.group(2))
 
     return directives
